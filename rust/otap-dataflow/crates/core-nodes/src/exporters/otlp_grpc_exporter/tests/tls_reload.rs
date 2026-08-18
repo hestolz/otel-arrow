@@ -539,6 +539,8 @@ fn run_parked_batch_rotation(shutdown_while_full: bool) {
                 },
                 metrics: OtlpGrpcExporterMetrics::register(&pipeline_ctx, None),
                 auth_provider: None,
+                #[cfg(feature = "mtls-transport")]
+                mtls_client: None,
             };
             let (pdata, pdata_rx) = mpsc::channel(1);
             let (control, control_rx) = mpsc::channel(2);
