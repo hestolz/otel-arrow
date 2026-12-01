@@ -53,7 +53,8 @@ impl ServerTlsRequest {
 /// gets an independent server configuration.
 #[capability(
     name = "mtls_server_provider",
-    description = "Supplies a rustls ServerConfig for inbound mTLS"
+    description = "Supplies a rustls ServerConfig for inbound mTLS",
+    must_be_consumed = true
 )]
 pub trait MtlsServerProvider {
     /// Builds a [`rustls::ServerConfig`] applying this provider's mTLS

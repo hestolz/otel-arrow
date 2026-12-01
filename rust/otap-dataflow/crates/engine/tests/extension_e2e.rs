@@ -1854,6 +1854,8 @@ const EXTENSION_FACTORIES: &[ExtensionFactory] = &[
     SHARED_COUNTER_SHARED_EXTENSION_FACTORY,
     CONSTRUCTED_EXTENSION_FACTORY,
     RC_COUNTER_EXTENSION_FACTORY,
+    #[cfg(feature = "mtls-capability")]
+    mtls_must_be_consumed::MTLS_CLIENT_EXTENSION_FACTORY,
 ];
 
 static TEST_PIPELINE_FACTORY: PipelineFactory<()> = PipelineFactory::new(
@@ -4862,4 +4864,111 @@ connections:
         lower.contains("timeout") || lower.contains("readiness"),
         "{msg}"
     );
+}
+
+// ---------------------------------------------------------------------
+// must_be_consumed -- an mTLS binding the node never uses fails the build
+// ---------------------------------------------------------------------
+
+#[cfg(feature = "mtls-capability")]
+mod mtls_must_be_consumed {
+    use super::*;
+    use otel_arrow_dfe_engine::capability::mtls_client_provider::{
+        ClientTlsRequest, MtlsClientProvider as MtlsClientProviderCap, MtlsError,
+    };
+
+    pub(super) const MTLS_CLIENT_EXTENSION_URN: &str = "urn:test:extension:mtls_client_provider";
+
+    #[derive(Clone)]
+    pub(super) struct UnusedMtlsClient;
+
+    impl otel_arrow_dfe_engine::shared::capability::MtlsClientProvider for UnusedMtlsClient {
+        fn client_tls_config(
+            &self,
+            _request: ClientTlsRequest,
+        ) -> Result<rustls::ClientConfig, MtlsError> {
+            Err(MtlsError::Provider("not used by this test".into()))
+        }
+    }
+
+    fn create(
+        _ctx: &ExtensionContext,
+        name: otel_arrow_dfe_config::ExtensionId,
+        user_config: Arc<otel_arrow_dfe_config::extension::ExtensionUserConfig>,
+        extension_config: &ExtensionConfig,
+    ) -> Result<ExtensionBundle, otel_arrow_dfe_config::error::Error> {
+        Ok(
+            ExtensionWrapper::builder(name, user_config, extension_config)
+                .passive()
+                .cloned()
+                .shared::<UnusedMtlsClient>(UnusedMtlsClient)
+                .build()
+                .expect("mTLS extension bundle builds"),
+        )
+    }
+
+    pub(super) const MTLS_CLIENT_EXTENSION_FACTORY: ExtensionFactory = ExtensionFactory {
+        name: MTLS_CLIENT_EXTENSION_URN,
+        description: "passive extension providing mtls_client_provider",
+        documentation_url: "",
+        capabilities: Some(extension_capabilities!(
+            shared: UnusedMtlsClient => [MtlsClientProviderCap]
+        )),
+        create,
+        validate_config: otel_arrow_dfe_config::validation::no_config,
+    };
+
+    /// Scenario: a node binds `mtls_client_provider` but its factory never takes it (as with
+    /// a node type that has no mTLS support, or one built without the feature that adds it).
+    /// Guarantees: building the pipeline fails and names the capability and extension, instead
+    /// of running the node without mTLS.
+    #[test]
+    fn unused_mtls_binding_fails_pipeline_build() {
+        let key = "mtls-unused";
+        let _probe = make_probe(key, CallSequence::None);
+        let yaml = format!(
+            r#"
+nodes:
+  receiver:
+    type: "{PROBE_RECEIVER_URN}"
+    config:
+      probe_key: "{key}"
+    capabilities:
+      mtls_client_provider: "mtls"
+  exporter:
+    type: "{NOOP_EXPORTER_URN}"
+
+extensions:
+  mtls:
+    type: "{MTLS_CLIENT_EXTENSION_URN}"
+
+connections:
+  - from: receiver
+    to: exporter
+"#
+        );
+        let config = PipelineConfig::from_yaml("test-group".into(), "test-pipeline".into(), &yaml)
+            .expect("yaml config parses + validates");
+        let (pipeline_ctx, _telemetry_system, _entity_key) = fresh_pipeline_env();
+        let Err(error) = TEST_PIPELINE_FACTORY.build(
+            pipeline_ctx,
+            config,
+            ChannelCapacityPolicy::default(),
+            TelemetryPolicy::default(),
+            std::collections::BTreeMap::new(),
+            None,
+            None,
+        ) else {
+            panic!("an unused mTLS binding must fail the pipeline build");
+        };
+        let message = error.to_string();
+        assert!(
+            message.contains("'mtls_client_provider'") && message.contains("'mtls'"),
+            "unexpected error: {message}"
+        );
+        assert!(
+            message.contains("did not use it"),
+            "unexpected error: {message}"
+        );
+    }
 }

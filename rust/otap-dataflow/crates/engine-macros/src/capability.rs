@@ -90,19 +90,48 @@ use syn::{
     token::Comma,
 };
 
-/// Parsed arguments from `#[capability(name = "...", description = "...")]`.
+/// Parsed arguments from `#[capability(name = "...", description = "...")]`,
+/// with an optional `must_be_consumed = true|false`.
 pub(crate) struct CapabilityArgs {
     pub name: LitStr,
     pub description: LitStr,
+    pub must_be_consumed: bool,
 }
 
 impl Parse for CapabilityArgs {
     fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
         let mut name: Option<LitStr> = None;
         let mut description: Option<LitStr> = None;
+        let mut must_be_consumed: Option<bool> = None;
 
         let metas = Punctuated::<Meta, Comma>::parse_terminated(input)?;
         for meta in metas {
+            if meta.path().is_ident("must_be_consumed") {
+                // Parsed strictly: a typo here must not silently fall back to `false`.
+                let Meta::NameValue(nv) = &meta else {
+                    return Err(syn::Error::new_spanned(
+                        meta,
+                        "expected `must_be_consumed = true` or `must_be_consumed = false`",
+                    ));
+                };
+                let syn::Expr::Lit(syn::ExprLit {
+                    lit: syn::Lit::Bool(value),
+                    ..
+                }) = &nv.value
+                else {
+                    return Err(syn::Error::new_spanned(
+                        &nv.value,
+                        "`must_be_consumed` must be the literal `true` or `false`",
+                    ));
+                };
+                if must_be_consumed.replace(value.value).is_some() {
+                    return Err(syn::Error::new_spanned(
+                        &nv.path,
+                        "duplicate `must_be_consumed` attribute",
+                    ));
+                }
+                continue;
+            }
             if let Meta::NameValue(nv) = meta {
                 let key = nv
                     .path
@@ -131,7 +160,8 @@ impl Parse for CapabilityArgs {
                     _ => {
                         return Err(syn::Error::new_spanned(
                             nv.path,
-                            "unknown capability attribute; expected `name` or `description`",
+                            "unknown capability attribute; expected `name`, `description` or \
+                             `must_be_consumed`",
                         ));
                     }
                 }
@@ -143,7 +173,11 @@ impl Parse for CapabilityArgs {
         let description = description
             .ok_or_else(|| input.error("missing required `description = \"...\"` attribute"))?;
 
-        Ok(CapabilityArgs { name, description })
+        Ok(CapabilityArgs {
+            name,
+            description,
+            must_be_consumed: must_be_consumed.unwrap_or(false),
+        })
     }
 }
 
@@ -335,6 +369,7 @@ pub(crate) fn expand_capability(args: CapabilityArgs, trait_item: ItemTrait) -> 
     let vis = &trait_item.vis;
     let cap_name_str = &args.name;
     let description_str = &args.description;
+    let must_be_consumed = args.must_be_consumed;
     let methods = trait_methods(&trait_item);
 
     // Names for generated items
@@ -581,6 +616,7 @@ pub(crate) fn expand_capability(args: CapabilityArgs, trait_item: ItemTrait) -> 
             crate::capability::KnownCapability {
                 name: #cap_name_str,
                 description: #description_str,
+                must_be_consumed: #must_be_consumed,
                 type_id: || ::std::any::TypeId::of::<#trait_name>(),
             };
     }
@@ -720,5 +756,45 @@ mod tests {
             err.contains("method-level lifetimes are supported"),
             "unexpected error: {err}"
         );
+    }
+
+    fn parse_args(src: &str) -> syn::Result<CapabilityArgs> {
+        syn::parse_str::<CapabilityArgs>(src)
+    }
+
+    /// Scenario: `must_be_consumed` is omitted, or given as a boolean literal.
+    /// Guarantees: omitted means `false`; the literal is carried through as written.
+    #[test]
+    fn must_be_consumed_defaults_to_false_and_accepts_bool_literals() {
+        let base = r#"name = "cap", description = "d""#;
+        assert!(!parse_args(base).unwrap().must_be_consumed);
+        assert!(
+            parse_args(&format!("{base}, must_be_consumed = true"))
+                .unwrap()
+                .must_be_consumed
+        );
+        assert!(
+            !parse_args(&format!("{base}, must_be_consumed = false"))
+                .unwrap()
+                .must_be_consumed
+        );
+    }
+
+    /// Scenario: `must_be_consumed` is written as a bare word, a non-boolean value, or twice.
+    /// Guarantees: each form is a compile error instead of silently meaning `false`.
+    #[test]
+    fn must_be_consumed_rejects_malformed_values() {
+        let base = r#"name = "cap", description = "d""#;
+        for extra in [
+            "must_be_consumed",
+            r#"must_be_consumed = "true""#,
+            "must_be_consumed = 1",
+            "must_be_consumed = true, must_be_consumed = true",
+        ] {
+            assert!(
+                parse_args(&format!("{base}, {extra}")).is_err(),
+                "`{extra}` must be rejected"
+            );
+        }
     }
 }

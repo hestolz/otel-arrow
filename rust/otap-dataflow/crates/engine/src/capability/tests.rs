@@ -53,6 +53,7 @@ impl ExtensionCapability for MacroTestCap {
 static _MACRO_TEST_CAP: KnownCapability = KnownCapability {
     name: "macro_test_cap",
     description: "Test capability for extension_capabilities! macro tests",
+    must_be_consumed: false,
     type_id: || TypeId::of::<MacroTestCap>(),
 };
 

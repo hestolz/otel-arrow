@@ -161,6 +161,12 @@ pub struct KnownCapability {
     ///
     /// TODO(extension-system): not yet read by any consumer.
     pub description: &'static str,
+    /// When `true`, every node that binds this capability must take it in
+    /// its factory; otherwise building the pipeline fails. Set with
+    /// `#[capability(must_be_consumed = true)]` for capabilities whose
+    /// silent omission would weaken security (for example mTLS), where
+    /// running the node without the capability is worse than not running it.
+    pub must_be_consumed: bool,
     /// `TypeId` of the zero-sized registration struct.
     pub type_id: fn() -> std::any::TypeId,
 }

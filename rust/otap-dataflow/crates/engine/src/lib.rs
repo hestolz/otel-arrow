@@ -1130,6 +1130,19 @@ impl<PData: 'static + Clone + Debug> PipelineFactory<PData> {
                 }
             }
 
+            if let Some((capability, extension)) = node_capabilities
+                .unconsumed_required_bindings()
+                .into_iter()
+                .next()
+            {
+                return Err(invalid_binding(format!(
+                    "capability '{capability}' is bound to extension '{extension}' but this \
+                     component did not use it. This capability must be used by every node that \
+                     binds it; the component may not support it, or may have been built \
+                     without the feature that enables it"
+                )));
+            }
+
             if base_ctx.admission().was_bound() {
                 admission_bound_nodes.push(name.as_ref().to_owned());
             } else if matches!(node_config.rate_limiters.as_deref(), Some([])) {

@@ -188,6 +188,9 @@ fn factory_create(
                 });
             }
         }
+        if exporter.mtls_client.is_some() {
+            require_https_endpoints(&exporter.config)?;
+        }
     }
 
     Ok(ExporterWrapper::local(
@@ -196,6 +199,38 @@ fn factory_create(
         node_config,
         exporter_config,
     ))
+}
+
+/// Rejects the configuration if any signal would be sent to a non-`https` URL.
+///
+/// With an mTLS provider bound, an `http://` URL would send telemetry
+/// unencrypted and without client authentication. Each signal uses its own
+/// override when set and `endpoint` otherwise, so `endpoint` is only checked
+/// when at least one signal falls back to it. The client pool also sets
+/// `https_only`, which additionally refuses redirects to non-HTTPS URLs.
+#[cfg(feature = "mtls-transport")]
+fn require_https_endpoints(config: &Config) -> Result<(), ConfigError> {
+    let signal_overrides = [
+        ("logs_endpoint", config.logs_endpoint.as_ref()),
+        ("metrics_endpoint", config.metrics_endpoint.as_ref()),
+        ("traces_endpoint", config.traces_endpoint.as_ref()),
+    ];
+    for (override_field, signal_override) in signal_overrides {
+        let (field, url) = match signal_override {
+            Some(url) => (override_field, url),
+            None => ("endpoint", &config.endpoint),
+        };
+        let is_https = reqwest::Url::parse(url).is_ok_and(|url| url.scheme() == "https");
+        if !is_https {
+            return Err(ConfigError::InvalidUserConfig {
+                error: format!(
+                    "mtls_client_provider capability is bound but `{field}` does not use \
+                     https; mTLS requires an https endpoint"
+                ),
+            });
+        }
+    }
+    Ok(())
 }
 
 impl OtlpHttpExporter {
@@ -1278,6 +1313,8 @@ impl HttpClientPool {
             // When an mTLS capability is bound, apply its rustls ClientConfig.
             // `use_preconfigured_tls` replaces reqwest's TLS config wholesale
             // (TLS takeover) while leaving timeouts/headers/etc. intact.
+            // `https_only` refuses any non-HTTPS URL, including redirect
+            // targets, so a redirect cannot move telemetry onto plain HTTP.
             #[cfg(feature = "mtls-transport")]
             let client_builder = match mtls_client {
                 Some(provider) => {
@@ -1292,7 +1329,9 @@ impl HttpClientPool {
                                 "mtls_client_provider failed to build ClientConfig: {e}"
                             ))
                         })?;
-                    client_builder.use_preconfigured_tls(tls_config)
+                    client_builder
+                        .use_preconfigured_tls(tls_config)
+                        .https_only(true)
                 }
                 None => client_builder,
             };
@@ -5038,5 +5077,188 @@ mod test {
     #[test]
     fn test_export_without_compression_omits_content_encoding() {
         run_compression_round_trip(None, None);
+    }
+
+    #[cfg(feature = "mtls-transport")]
+    mod mtls {
+        use super::*;
+        use otel_arrow_dfe_engine::capability::mtls_client_provider::{
+            ClientTlsRequest, MtlsError,
+        };
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
+
+        /// Test provider that trusts a single CA and presents no client certificate.
+        struct TrustCaProvider {
+            ca_pem: String,
+        }
+
+        impl otel_arrow_dfe_engine::local::capability::MtlsClientProvider for TrustCaProvider {
+            fn client_tls_config(
+                &self,
+                _request: ClientTlsRequest,
+            ) -> Result<rustls::ClientConfig, MtlsError> {
+                let mut roots = rustls::RootCertStore::empty();
+                roots
+                    .add(CertificateDer::from_pem_slice(self.ca_pem.as_bytes()).unwrap())
+                    .unwrap();
+                Ok(rustls::ClientConfig::builder()
+                    .with_root_certificates(roots)
+                    .with_no_client_auth())
+            }
+        }
+
+        /// Runs an HTTPS server that answers every request with a 307 redirect to `location`.
+        fn run_tls_redirect_server(
+            tokio_rt: &Runtime,
+            endpoint_addr: &str,
+            cert: &otel_arrow_dfe_test_tls_certs::GeneratedCert,
+            location: String,
+        ) -> CancellationToken {
+            let server_config = rustls::ServerConfig::builder()
+                .with_no_client_auth()
+                .with_single_cert(
+                    vec![CertificateDer::from_pem_slice(cert.cert_pem.as_bytes()).unwrap()],
+                    PrivateKeyDer::from_pem_slice(cert.key_pem.as_bytes()).unwrap(),
+                )
+                .unwrap();
+            let acceptor = tokio_rustls::TlsAcceptor::from(Arc::new(server_config));
+            let cancel = CancellationToken::new();
+            let cancel2 = cancel.clone();
+            let endpoint_addr = endpoint_addr.to_string();
+            _ = tokio_rt.spawn(async move {
+                let listener = tokio::net::TcpListener::bind(endpoint_addr).await.unwrap();
+                loop {
+                    let (stream, _) = tokio::select! {
+                        _ = cancel2.cancelled() => break,
+                        accepted = listener.accept() => accepted.unwrap(),
+                    };
+                    let acceptor = acceptor.clone();
+                    let location = location.clone();
+                    drop(tokio::spawn(async move {
+                        let Ok(tls) = acceptor.accept(stream).await else {
+                            return;
+                        };
+                        let service =
+                            service_fn(move |_req: hyper::Request<hyper::body::Incoming>| {
+                                let location = location.clone();
+                                async move {
+                                    Ok::<_, hyper::Error>(
+                                        Response::builder()
+                                            .status(307)
+                                            .header(header::LOCATION, location)
+                                            .body(Full::new(Bytes::new()))
+                                            .unwrap(),
+                                    )
+                                }
+                            });
+                        let _ = http1::Builder::new()
+                            .serve_connection(TokioIo::new(tls), service)
+                            .await;
+                    }));
+                }
+            });
+            cancel
+        }
+
+        /// Scenario: an HTTPS endpoint reached through a bound mTLS provider redirects to a
+        /// plain-HTTP URL.
+        /// Guarantees: the client refuses the redirect and nothing reaches the plain-HTTP server.
+        #[test]
+        fn test_mtls_client_refuses_redirect_to_plain_http() {
+            otel_arrow_dfe_otap::crypto::ensure_crypto_provider();
+            let tokio_rt = Runtime::new().unwrap();
+
+            let ca = generate_ca("Test CA");
+            let server_cert = ca.issue_leaf(
+                "localhost",
+                Some("localhost"),
+                Some(ExtendedKeyUsage::ServerAuth),
+            );
+
+            let plain_addr = format!(
+                "127.0.0.1:{}",
+                otel_arrow_dfe_test_net::pick_unused_loopback_tcp_port()
+            );
+            let captured: Arc<parking_lot::Mutex<Option<HeaderMap>>> =
+                Arc::new(parking_lot::Mutex::new(None));
+            let plain_cancel = run_header_capture_server(&tokio_rt, &plain_addr, captured.clone());
+            wait_for_port_ready(&plain_addr);
+
+            let tls_port = otel_arrow_dfe_test_net::pick_unused_loopback_tcp_port();
+            let tls_addr = format!("127.0.0.1:{tls_port}");
+            let tls_cancel = run_tls_redirect_server(
+                &tokio_rt,
+                &tls_addr,
+                &server_cert,
+                format!("http://{plain_addr}/v1/logs"),
+            );
+            wait_for_port_ready(&tls_addr);
+
+            let provider = TrustCaProvider {
+                ca_pem: ca.cert_pem.clone(),
+            };
+            let endpoint = format!("https://localhost:{tls_port}");
+            let result = tokio_rt.block_on(async {
+                let mut pool = HttpClientPool::try_new(
+                    &HttpClientSettings::default(),
+                    NonZeroUsize::new(1).unwrap(),
+                    Some(&provider),
+                    &endpoint,
+                )
+                .await
+                .expect("failed to build client pool");
+                pool.get_client()
+                    .post(format!("{endpoint}/v1/logs"))
+                    .body(Vec::new())
+                    .send()
+                    .await
+            });
+
+            tls_cancel.cancel();
+            plain_cancel.cancel();
+
+            let err = result.expect_err("redirect to plain HTTP must be refused");
+            assert!(
+                err.is_redirect() || err.is_builder(),
+                "unexpected error: {err:?}"
+            );
+            assert!(
+                captured.lock().is_none(),
+                "the plain-HTTP server must never receive the request"
+            );
+        }
+
+        /// Scenario: an mTLS provider is bound and a signal would be sent to an `http` URL,
+        /// either through its own override or by falling back to `endpoint`.
+        /// Guarantees: configuration is rejected and names the field that supplied the URL; an
+        /// `http` base endpoint that every signal overrides is accepted because it is never used.
+        #[test]
+        fn test_mtls_requires_https_for_every_signal() {
+            let https = "https://collector:4318".to_string();
+            let plain = "http://collector:4318".to_string();
+            assert!(require_https_endpoints(&default_test_config(https.clone())).is_ok());
+
+            let err = require_https_endpoints(&default_test_config(plain.clone())).unwrap_err();
+            assert!(err.to_string().contains("`endpoint`"), "{err}");
+
+            let mut all_overridden = default_test_config(plain);
+            all_overridden.logs_endpoint = Some(format!("{https}/v1/logs"));
+            all_overridden.metrics_endpoint = Some(format!("{https}/v1/metrics"));
+            all_overridden.traces_endpoint = Some(format!("{https}/v1/traces"));
+            assert!(require_https_endpoints(&all_overridden).is_ok());
+
+            for field in ["logs_endpoint", "metrics_endpoint", "traces_endpoint"] {
+                let mut config = default_test_config(https.clone());
+                let plain_override = Some("HTTP://collector:4318/v1/x".to_string());
+                match field {
+                    "logs_endpoint" => config.logs_endpoint = plain_override,
+                    "metrics_endpoint" => config.metrics_endpoint = plain_override,
+                    _ => config.traces_endpoint = plain_override,
+                }
+                let err = require_https_endpoints(&config).unwrap_err();
+                assert!(err.to_string().contains(&format!("`{field}`")), "{err}");
+            }
+        }
     }
 }

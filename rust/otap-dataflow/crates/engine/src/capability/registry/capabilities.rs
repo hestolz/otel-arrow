@@ -5,7 +5,9 @@
 //! bindings, with `require_*` and `optional_*` accessors.
 
 use super::{Error, ResolvedLocalEntry, ResolvedSharedEntry};
+use otel_arrow_dfe_config::ExtensionId;
 use std::any::TypeId;
+use std::cell::Cell;
 use std::collections::HashMap;
 /// Per-node capability bindings resolved from the
 /// [`CapabilityRegistry`](super::CapabilityRegistry).
@@ -309,6 +311,42 @@ impl Capabilities {
             return Ok(None);
         }
         self.require_shared::<C>().map(Some)
+    }
+
+    /// Returns `(capability name, extension)` for each binding of a
+    /// `must_be_consumed` capability that this node's factory did not take,
+    /// sorted by capability name.
+    ///
+    /// Checks this node's own `produce` slots rather than `tracker_consumed`:
+    /// that flag is shared by every node bound to the same extension, so
+    /// another node taking the capability would hide this node not taking it.
+    /// Taking a binding through any accessor empties at least one of its slots
+    /// (see the one-shot contract on [`Self::require_local`]).
+    pub(crate) fn unconsumed_required_bindings(&self) -> Vec<(&'static str, ExtensionId)> {
+        fn taken<T>(slot: &Cell<Option<T>>) -> bool {
+            let value = slot.take();
+            let taken = value.is_none();
+            slot.set(value);
+            taken
+        }
+
+        let mut unconsumed: Vec<_> = crate::capability::KNOWN_CAPABILITIES
+            .iter()
+            .filter(|known| known.must_be_consumed)
+            .filter_map(|known| {
+                let id = (known.type_id)();
+                let local = self.local.get(&id);
+                let shared = self.shared.get(&id);
+                let extension = local
+                    .map(|entry| &entry.extension_id)
+                    .or_else(|| shared.map(|entry| &entry.extension_id))?;
+                let was_taken = local.is_some_and(|entry| taken(&entry.produce))
+                    || shared.is_some_and(|entry| taken(&entry.produce));
+                (!was_taken).then(|| (known.name, extension.clone()))
+            })
+            .collect();
+        unconsumed.sort_unstable_by_key(|(name, _)| *name);
+        unconsumed
     }
 }
 

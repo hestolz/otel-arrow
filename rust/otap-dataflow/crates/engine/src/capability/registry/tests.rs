@@ -55,6 +55,7 @@ impl super::super::ExtensionCapability for TestCap {
 static _TEST_CAP: super::super::KnownCapability = super::super::KnownCapability {
     name: "test_cap",
     description: "Test capability for unit tests",
+    must_be_consumed: true,
     type_id: || TypeId::of::<TestCap>(),
 };
 
@@ -1561,6 +1562,7 @@ impl super::super::ExtensionCapability for MutSelfCap {
 static _MUT_SELF_CAP: super::super::KnownCapability = super::super::KnownCapability {
     name: "mut_self_cap",
     description: "Test capability with &mut self method",
+    must_be_consumed: false,
     type_id: || TypeId::of::<MutSelfCap>(),
 };
 
@@ -1807,4 +1809,100 @@ fn test_tracker_consumed_empty_when_no_capability_consumed() {
 
     assert!(tracker.consumed_local().is_empty());
     assert!(tracker.consumed_shared().is_empty());
+}
+
+// -- must_be_consumed ---------------------------------------------------------
+
+fn resolve_test_cap(reg: &CapabilityRegistry) -> Capabilities {
+    let mut tracker = ConsumedTracker::new();
+    resolve_bindings(
+        &bindings("test_cap", "ext-a"),
+        reg,
+        &known_exts(&["ext-a"]),
+        &mut tracker,
+    )
+    .unwrap()
+}
+
+/// Scenario: a node binds a `must_be_consumed` capability (`TestCap`) and its factory takes
+/// it through each accessor and binding shape: shared only, local through `SharedAsLocal`,
+/// native local only, and native local plus native shared.
+/// Guarantees: the binding is reported while untaken and never after it is taken.
+#[test]
+fn test_unconsumed_required_bindings_tracks_each_binding_shape() {
+    type Take = fn(&Capabilities);
+    let take_shared: Take = |caps| drop(caps.require_shared::<TestCap>().unwrap());
+    let take_local: Take = |caps| drop(caps.require_local::<TestCap>().unwrap());
+    let shared_only = |reg: &mut CapabilityRegistry| register_shared(reg, "ext-a", "v");
+    let local_only = |reg: &mut CapabilityRegistry| register_local(reg, "ext-a", "v");
+    let dual = |reg: &mut CapabilityRegistry| {
+        register_local(reg, "ext-a", "v");
+        register_shared(reg, "ext-a", "v");
+    };
+    let cases: [(&str, fn(&mut CapabilityRegistry), Take); 5] = [
+        ("shared only, require_shared", shared_only, take_shared),
+        ("shared only, SharedAsLocal", shared_only, take_local),
+        ("local only, require_local", local_only, take_local),
+        ("dual, require_local", dual, take_local),
+        ("dual, require_shared", dual, take_shared),
+    ];
+    for (label, register, take) in cases {
+        let mut reg = CapabilityRegistry::new();
+        register(&mut reg);
+        let caps = resolve_test_cap(&reg);
+        let unconsumed = caps.unconsumed_required_bindings();
+        assert_eq!(
+            unconsumed.len(),
+            1,
+            "{label}: untaken binding must be reported"
+        );
+        assert_eq!(unconsumed[0].0, "test_cap", "{label}");
+        assert_eq!(unconsumed[0].1.as_ref(), "ext-a", "{label}");
+
+        take(&caps);
+        assert!(
+            caps.unconsumed_required_bindings().is_empty(),
+            "{label}: taken binding must not be reported"
+        );
+    }
+}
+
+/// Scenario: a node binds a capability that is not `must_be_consumed` (`MutSelfCap`) and
+/// never takes it.
+/// Guarantees: it is not reported, so such bindings keep the existing drop-if-unused
+/// behavior.
+#[test]
+fn test_unconsumed_required_bindings_ignores_optional_capabilities() {
+    let mut reg = CapabilityRegistry::new();
+    let factory = crate::capability::LocalInstanceFactory::new(|| {
+        Box::new(MutSelfImpl { counter: 0 }) as Box<dyn Any>
+    });
+    reg.register_local(
+        TypeId::of::<MutSelfCap>(),
+        MutSelfCap::local_entry::<MutSelfImpl>("ext".into(), factory),
+    )
+    .unwrap();
+    let mut tracker = ConsumedTracker::new();
+    let caps = resolve_bindings(
+        &bindings("mut_self_cap", "ext"),
+        &reg,
+        &known_exts(&["ext"]),
+        &mut tracker,
+    )
+    .unwrap();
+    assert!(caps.unconsumed_required_bindings().is_empty());
+}
+
+/// Guarantees: both mTLS capabilities are registered as `must_be_consumed`, so a node that
+/// binds one but does not use it fails pipeline construction instead of running without mTLS.
+#[cfg(feature = "mtls-capability")]
+#[test]
+fn test_mtls_capabilities_must_be_consumed() {
+    for name in ["mtls_client_provider", "mtls_server_provider"] {
+        let known = crate::capability::KNOWN_CAPABILITIES
+            .iter()
+            .find(|known| known.name == name)
+            .unwrap_or_else(|| panic!("{name} is not registered"));
+        assert!(known.must_be_consumed, "{name} must be must_be_consumed");
+    }
 }

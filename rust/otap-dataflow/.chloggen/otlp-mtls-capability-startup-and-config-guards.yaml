@@ -20,3 +20,9 @@ subtext: |
   Adds `mtls_client_provider` and `mtls_server_provider` capability contracts
   and OTLP gRPC/HTTP exporter plus OTLP receiver integration under
   `mtls-capability` / `mtls-transport` feature gates.
+  Capabilities can be declared `#[capability(must_be_consumed = true)]`; a node
+  that binds such a capability but does not take it in its factory fails
+  pipeline construction. Both mTLS capabilities use this. With an mTLS
+  provider bound, the OTLP HTTP exporter requires `https` URLs for every signal
+  and refuses non-HTTPS redirect targets, and the OTLP receiver rejects
+  `protocols.http`, which the capability does not secure.

@@ -270,6 +270,17 @@ pub static OTLP_RECEIVER: ReceiverFactory<OtapPdata> = ReceiverFactory {
                     });
                 }
             }
+            // The capability secures only the gRPC listener. An HTTP listener
+            // next to it would accept connections without mTLS.
+            if receiver.mtls_server.is_some() && receiver.config.protocols.http.is_some() {
+                return Err(otel_arrow_dfe_config::error::Error::InvalidUserConfig {
+                    error: "mtls_server_provider capability is bound but protocols.http is \
+                            configured; the capability secures only the gRPC listener, so the \
+                            HTTP listener would accept connections without mTLS -- remove \
+                            protocols.http or unbind the capability"
+                        .into(),
+                });
+            }
         }
 
         Ok(
@@ -5738,5 +5749,90 @@ mod tests {
             .set_receiver(receiver)
             .run_test(scenario)
             .run_validation_concurrent(validation);
+    }
+
+    #[cfg(feature = "mtls-transport")]
+    mod mtls {
+        use super::*;
+        use otel_arrow_dfe_engine::capability::mtls_server_provider::{
+            MtlsError, MtlsServerProvider as MtlsServerProviderCap, ServerTlsRequest,
+        };
+        use otel_arrow_dfe_engine::capability::registry::CapabilityRegistry;
+        use otel_arrow_dfe_engine::capability::{ExtensionCapability, SharedInstanceFactory};
+        use otel_arrow_dfe_engine::extension_capabilities;
+        use otel_arrow_dfe_engine::testing::capability::resolve_bindings_for_test;
+        use std::any::Any;
+        use std::collections::HashSet;
+
+        /// The factory only takes the provider; it never asks it for a TLS config.
+        #[derive(Clone)]
+        struct UnusedServerProvider;
+
+        impl otel_arrow_dfe_engine::shared::capability::MtlsServerProvider for UnusedServerProvider {
+            fn server_tls_config(
+                &self,
+                _request: ServerTlsRequest,
+            ) -> Result<rustls::ServerConfig, MtlsError> {
+                Err(MtlsError::Provider("not used by factory tests".into()))
+            }
+        }
+
+        fn create_with_bound_provider(
+            protocols: Value,
+        ) -> Result<(), otel_arrow_dfe_config::error::Error> {
+            let mut node_config = NodeUserConfig::new_receiver_config(OTLP_RECEIVER_URN);
+            node_config.config = serde_json::json!({ "protocols": protocols });
+            let _ = node_config
+                .capabilities
+                .insert(MtlsServerProviderCap::NAME.into(), "mtls".into());
+
+            let mut registry = CapabilityRegistry::new();
+            let caps =
+                extension_capabilities!(shared: UnusedServerProvider => [MtlsServerProviderCap]);
+            (caps.register_shared)(
+                "mtls".into(),
+                SharedInstanceFactory::new(|| {
+                    Box::new(UnusedServerProvider) as Box<dyn Any + Send>
+                }),
+                &mut registry,
+            )
+            .expect("register provider");
+            let capabilities = resolve_bindings_for_test(
+                &node_config.capabilities,
+                &registry,
+                &HashSet::from(["mtls".into()]),
+            )
+            .expect("resolve bindings");
+
+            (OTLP_RECEIVER.create)(
+                test_pipeline_context(),
+                test_node("otlp_mtls"),
+                Arc::new(node_config),
+                &ReceiverConfig::new("otlp_mtls"),
+                &capabilities,
+            )
+            .map(|_| ())
+        }
+
+        /// Scenario: `mtls_server_provider` is bound and the receiver also configures an HTTP
+        /// listener, which the capability does not secure.
+        /// Guarantees: the factory rejects the configuration; a gRPC-only configuration with
+        /// the same binding is accepted.
+        #[test]
+        fn test_mtls_server_binding_rejects_http_listener() {
+            let grpc = serde_json::json!({ "listening_addr": "127.0.0.1:4317" });
+            let http = serde_json::json!({ "listening_addr": "127.0.0.1:4318" });
+
+            create_with_bound_provider(serde_json::json!({ "grpc": grpc }))
+                .expect("gRPC-only receiver with a bound mTLS provider must be accepted");
+
+            for protocols in [
+                serde_json::json!({ "http": http }),
+                serde_json::json!({ "grpc": grpc, "http": http }),
+            ] {
+                let err = create_with_bound_provider(protocols).unwrap_err();
+                assert!(err.to_string().contains("protocols.http"), "{err}");
+            }
+        }
     }
 }
