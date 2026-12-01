@@ -320,6 +320,13 @@ Behavior when the capability is bound:
   reqwest's preconfigured TLS hook.
 - `http.tls` client identity fields (`cert_file`, `cert_pem`, `key_file`,
   `key_pem`) must not be set at the same time; that configuration is rejected.
+- Every signal must be sent to an `https` URL: each per-signal endpoint that
+  is set, and `endpoint` for any signal without one. Otherwise the
+  configuration is rejected.
+- The client only sends requests to `https` URLs, including redirect targets,
+  so a redirect cannot move telemetry onto plain HTTP.
+- The capability must be used: if the exporter is built without the
+  `mtls-transport` feature, binding it makes pipeline construction fail.
 
 ## Examples
 

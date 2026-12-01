@@ -161,6 +161,10 @@ Behavior when the capability is bound:
 - `protocols.grpc.tls` client identity fields (`cert_file`, `cert_pem`,
   `key_file`, `key_pem`) must not be set at the same time; that configuration
   is rejected.
+- `protocols.http` must not be configured, because the capability secures only
+  the gRPC listener; that configuration is rejected.
+- The capability must be used: if the receiver is built without the
+  `mtls-transport` feature, binding it makes pipeline construction fail.
 
 ## Examples
 

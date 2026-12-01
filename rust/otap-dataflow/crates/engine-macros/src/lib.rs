@@ -124,8 +124,20 @@ pub fn pipeline_factory(args: TokenStream, input: TokenStream) -> TokenStream {
 /// static _KNOWN_CAP_BEARER_TOKEN_PROVIDER: KnownCapability = KnownCapability {
 ///     name: "bearer_token_provider",
 ///     description: "Provides bearer tokens",
+///     must_be_consumed: false,
 ///     type_id: || TypeId::of::<BearerTokenProvider>(),
 /// };
+/// ```
+///
+/// # Required consumption
+///
+/// By default, a capability that a node binds but its factory never takes is
+/// dropped without error. Add `must_be_consumed = true` to make that a pipeline
+/// construction error instead, for capabilities where running the node without
+/// them would weaken security (for example mTLS):
+///
+/// ```rust,ignore
+/// #[capability(name = "mtls_client_provider", description = "...", must_be_consumed = true)]
 /// ```
 ///
 /// # Consuming capabilities

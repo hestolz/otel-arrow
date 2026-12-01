@@ -65,7 +65,8 @@ pub enum MtlsError {
 /// gets an independent client configuration.
 #[capability(
     name = "mtls_client_provider",
-    description = "Supplies a rustls ClientConfig for outbound mTLS"
+    description = "Supplies a rustls ClientConfig for outbound mTLS",
+    must_be_consumed = true
 )]
 pub trait MtlsClientProvider {
     /// Builds a [`rustls::ClientConfig`] applying this provider's mTLS
