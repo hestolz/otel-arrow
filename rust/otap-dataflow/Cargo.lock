@@ -4089,8 +4089,7 @@ dependencies = [
 [[package]]
 name = "geneva-uploader"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a724845d928c18ff7b826aabaf1fe5aa7a77cfaa493ee95520a7a55ae9fc70c2"
+source = "git+https://github.com/hestolz/opentelemetry-rust-contrib?branch=hestolz%2Fgeneva-uploader-columns#c7a743ef2f90f41a4fee2222d14be127d1a5d0ac"
 dependencies = [
  "azure_core 0.29.1",
  "azure_identity 0.29.0",
