@@ -388,6 +388,77 @@ pub struct LogsConfig {
     /// Optional logs routing configuration for mapping records to different tables
     #[serde(default)]
     pub event_name_mapping: Option<LogsEventNameMappingConfig>,
+    /// How each log record becomes a Geneva row. Defaults to `common_schema`.
+    #[serde(default)]
+    pub row_layout: LogRowLayoutConfig,
+}
+
+/// Log row layout configuration (wrapper for YAML deserialization of
+/// geneva-uploader's `LogRowLayout`).
+///
+/// ```yaml
+/// row_layout:
+///   type: attributes
+///   type_hints_attribute: geneva.bond_types
+/// ```
+#[derive(Debug, Deserialize, Clone, PartialEq, Eq)]
+#[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
+pub enum LogRowLayoutConfig {
+    /// Common Schema 4.0 columns, then the record, resource and scope
+    /// attributes (the default).
+    // A struct variant, not a unit one, so that `deny_unknown_fields` also
+    // rejects settings of the other layout here.
+    CommonSchema {},
+    /// A `TIMESTAMP` column followed by the record's attributes and nothing
+    /// else, the row shape the Geneva Monitoring Agent writes.
+    Attributes {
+        /// Key of the record attribute whose value gives Bond types for other
+        /// attributes (e.g. `Level=i32;Seq=u64;PreciseTimeStamp=dt`). The
+        /// attribute itself is not written.
+        #[serde(
+            default,
+            deserialize_with = "deserialize_optional_non_empty_type_hints_attribute"
+        )]
+        type_hints_attribute: Option<String>,
+    },
+}
+
+impl Default for LogRowLayoutConfig {
+    fn default() -> Self {
+        Self::CommonSchema {}
+    }
+}
+
+fn deserialize_optional_non_empty_type_hints_attribute<'de, D>(
+    deserializer: D,
+) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    let value = Option::<String>::deserialize(deserializer)?;
+    if value.as_deref().is_some_and(str::is_empty) {
+        return Err(serde::de::Error::custom(
+            "logs.row_layout.type_hints_attribute must not be empty",
+        ));
+    }
+    Ok(value)
+}
+
+impl From<LogRowLayoutConfig> for geneva_uploader::LogRowLayout {
+    fn from(config: LogRowLayoutConfig) -> Self {
+        match config {
+            LogRowLayoutConfig::CommonSchema {} => geneva_uploader::LogRowLayout::CommonSchema,
+            LogRowLayoutConfig::Attributes {
+                type_hints_attribute,
+            } => {
+                let mut layout = geneva_uploader::AttributesRowLayout::new();
+                if let Some(key) = type_hints_attribute {
+                    layout = layout.with_type_hints_attribute(key);
+                }
+                geneva_uploader::LogRowLayout::Attributes(layout)
+            }
+        }
+    }
 }
 
 /// Span routing key configuration (custom deserializer for validation)
@@ -925,6 +996,7 @@ impl Config {
             .map(|logs| geneva_uploader::client::LogsConfig {
                 default_event_name: logs.default_event_name.clone(),
                 event_name_mapping: logs.event_name_mapping.clone().map(|m| m.into()),
+                row_layout: logs.row_layout.clone().into(),
             });
         let traces_config =
             self.spans
@@ -4900,6 +4972,69 @@ mod tests {
         let parsed: Config = serde_json::from_value(test_config()).expect("config should parse");
         let client_config = configured_client_config(&parsed);
         assert!(client_config.obo_event_map.is_none());
+    }
+
+    /// Scenario: `logs.row_layout` is omitted, set to `common_schema`, or set to
+    /// `attributes` with and without `type_hints_attribute`.
+    /// Guarantees: Each form reaches the uploader as the matching
+    /// `LogRowLayout`, and an omitted layout keeps the Common Schema default.
+    #[test]
+    fn test_logs_row_layout_reaches_uploader_config() {
+        let row_layout_for = |row_layout: Option<serde_json::Value>| {
+            let mut config = test_config();
+            if let Some(row_layout) = row_layout {
+                config["logs"]["row_layout"] = row_layout;
+            }
+            let parsed: Config = serde_json::from_value(config).expect("config should parse");
+            configured_client_config(&parsed)
+                .logs
+                .expect("logs config present")
+                .row_layout
+        };
+
+        assert_eq!(
+            row_layout_for(None),
+            geneva_uploader::LogRowLayout::CommonSchema
+        );
+        assert_eq!(
+            row_layout_for(Some(serde_json::json!({ "type": "common_schema" }))),
+            geneva_uploader::LogRowLayout::CommonSchema
+        );
+        assert_eq!(
+            row_layout_for(Some(serde_json::json!({ "type": "attributes" }))),
+            geneva_uploader::LogRowLayout::Attributes(geneva_uploader::AttributesRowLayout::new())
+        );
+        assert_eq!(
+            row_layout_for(Some(serde_json::json!({
+                "type": "attributes",
+                "type_hints_attribute": "geneva.bond_types"
+            }))),
+            geneva_uploader::LogRowLayout::Attributes(
+                geneva_uploader::AttributesRowLayout::new()
+                    .with_type_hints_attribute("geneva.bond_types")
+            )
+        );
+    }
+
+    /// Scenario: `logs.row_layout` has an unknown type, an empty
+    /// `type_hints_attribute`, or a `type_hints_attribute` on the Common Schema
+    /// layout.
+    /// Guarantees: Deserialization fails, so `--validate` rejects these configs
+    /// instead of the exporter failing or ignoring the setting at startup.
+    #[test]
+    fn test_logs_row_layout_rejects_invalid_config() {
+        for row_layout in [
+            serde_json::json!({ "type": "bond" }),
+            serde_json::json!({ "type": "attributes", "type_hints_attribute": "" }),
+            serde_json::json!({ "type": "common_schema", "type_hints_attribute": "x" }),
+        ] {
+            let mut config = test_config();
+            config["logs"]["row_layout"] = row_layout.clone();
+            assert!(
+                serde_json::from_value::<Config>(config).is_err(),
+                "{row_layout} should be rejected"
+            );
+        }
     }
 
     fn configured_client_config(config: &Config) -> GenevaClientConfig {
