@@ -275,6 +275,24 @@ config:
     type: systemmanagedidentity
     msi_resource: "https://monitor.azure.com/"
 
+  # Optional log settings.
+  logs:
+    default_event_name: Log
+    # How each log record becomes a Geneva row (default: common_schema).
+    # "common_schema" writes the Common Schema 4.0 columns (env_name, env_ver,
+    # TIMESTAMP, env_time, Tenant, Role, RoleInstance, name, severityNumber,
+    # ...), then the record, resource and scope attributes. "attributes" writes
+    # a TIMESTAMP column followed by the record's attributes and nothing else,
+    # the row shape the Geneva Monitoring Agent writes; use it when the
+    # attributes already are the event's columns. type_hints_attribute
+    # optionally names a record attribute whose value (for example
+    # "Level=i32;Seq=u64;PreciseTimeStamp=dt") writes integer attributes as
+    # int32, uint64 (same bits) or date-time (nanoseconds since the Unix epoch)
+    # columns; that attribute isn't written.
+    row_layout:
+      type: attributes
+      type_hints_attribute: geneva.bond_types
+
   # Reserved for future buffering/flush behavior (default: 1000).
   max_buffer_size: 1000
 
